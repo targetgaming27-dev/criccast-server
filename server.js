@@ -1,6 +1,13 @@
 // CRIC CAST user tracking server (no dependencies, Node >= 18)
 // Endpoints: POST /register, POST /heartbeat, POST /live,
-//            GET /admin?key=ADMIN_KEY, GET /health
+//            GET /admin?key=ADMIN_KEY, GET /health,
+//            GET /youtube/config, POST /youtube/token,
+//            POST /youtube/refresh
+// YouTube seedha login (v6.26): Client Secret SIRF server env me
+// rakho — YOUTUBE_CLIENT_ID aur YOUTUBE_CLIENT_SECRET (Railway
+// Variables). Secret app/code me kabhi mat rakho, log bhi mat karo.
+// App ko /youtube/config se sirf public Client ID milta hai;
+// token exchange/refresh yahi server secret lagakar karta hai.
 // Data is stored in users.json next to this file. NOTE: on hosts with an
 // ephemeral filesystem (e.g. Railway free) the file resets on redeploy —
 // attach a volume or a database later for permanent records.
@@ -11,6 +18,11 @@ const { URL } = require('url');
 
 const PORT = process.env.PORT || 8080;
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
+const YT_CLIENT_ID = process.env.YOUTUBE_CLIENT_ID ||
+  process.env.YT_CLIENT_ID || '';
+const YT_CLIENT_SECRET = process.env.YOUTUBE_CLIENT_SECRET ||
+  process.env.YT_CLIENT_SECRET || '';
+const YT_REDIRECT_URI = 'http://127.0.0.1:8765/';
 const DATA_FILE = path.join(__dirname, 'users.json');
 
 let users = {};
@@ -57,6 +69,39 @@ function json(res, code, obj) {
   res.end(JSON.stringify(obj));
 }
 
+
+function youtubeConfigured() {
+  return Boolean(YT_CLIENT_ID && YT_CLIENT_SECRET);
+}
+
+// Google token endpoint ko secret yahi server lagata hai.
+// Jawab me sirf token fields jaate hain, secret kabhi nahi.
+async function googleToken(form, res) {
+  try {
+    const r = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(form).toString()
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.access_token) {
+      return json(res, 400, {
+        ok: false,
+        error: j.error_description || j.error || 'Google login failed'
+      });
+    }
+    return json(res, 200, {
+      ok: true,
+      access_token: j.access_token,
+      refresh_token: j.refresh_token || '',
+      expires_in: j.expires_in || 0,
+      token_type: j.token_type || 'Bearer'
+    });
+  } catch (e) {
+    return json(res, 502, { ok: false, error: 'Google tak nahi pahuncha' });
+  }
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
@@ -64,7 +109,7 @@ const server = http.createServer((req, res) => {
   if (req.method === 'GET' && p === '/health') {
     const online = Object.values(users)
       .filter(u => Date.now() - new Date(u.lastSeen) < 3 * 60 * 1000).length;
-    return json(res, 200, { ok: true, app: 'CRIC CAST', users: Object.keys(users).length, online });
+    return json(res, 200, { ok: true, app: 'CRIC CAST', users: Object.keys(users).length, online, youtubeConfigured: youtubeConfigured() });
   }
 
   if (req.method === 'POST' && (p === '/register' || p === '/heartbeat')) {
@@ -87,6 +132,57 @@ const server = http.createServer((req, res) => {
       }
       save();
       json(res, 200, { ok: true });
+    });
+  }
+
+
+  // v6.26 seedha YouTube login: app ko sirf public Client ID do.
+  if (req.method === 'GET' && p === '/youtube/config') {
+    if (!youtubeConfigured()) {
+      return json(res, 503, { ok: false, error: 'youtube login not configured' });
+    }
+    return json(res, 200, { ok: true, clientId: YT_CLIENT_ID });
+  }
+
+  if (req.method === 'POST' && p === '/youtube/token') {
+    if (!youtubeConfigured()) {
+      return json(res, 503, { ok: false, error: 'youtube login not configured' });
+    }
+    return readBody(req, body => {
+      const code = String(body.code || '');
+      const verifier = String(body.codeVerifier || '');
+      if (!code || code.length > 512 || !verifier || verifier.length > 256) {
+        return json(res, 400, { ok: false, error: 'login code missing' });
+      }
+      if (body.redirectUri && body.redirectUri !== YT_REDIRECT_URI) {
+        return json(res, 400, { ok: false, error: 'redirect mismatch' });
+      }
+      googleToken({
+        client_id: YT_CLIENT_ID,
+        client_secret: YT_CLIENT_SECRET,
+        code,
+        code_verifier: verifier,
+        grant_type: 'authorization_code',
+        redirect_uri: YT_REDIRECT_URI
+      }, res);
+    });
+  }
+
+  if (req.method === 'POST' && p === '/youtube/refresh') {
+    if (!youtubeConfigured()) {
+      return json(res, 503, { ok: false, error: 'youtube login not configured' });
+    }
+    return readBody(req, body => {
+      const refreshToken = String(body.refreshToken || '');
+      if (!refreshToken || refreshToken.length > 512) {
+        return json(res, 400, { ok: false, error: 'refresh token missing' });
+      }
+      googleToken({
+        client_id: YT_CLIENT_ID,
+        client_secret: YT_CLIENT_SECRET,
+        refresh_token: refreshToken,
+        grant_type: 'refresh_token'
+      }, res);
     });
   }
 
